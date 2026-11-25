@@ -3,19 +3,35 @@
 #include <d3dcompiler.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <new>
+#include <random>
 #include <utility>
-#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
 
+constexpr DXGI_FORMAT renderFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+constexpr UINT msaaSamples = 4;
+constexpr UINT spriteSheetSize = 2048;
+
 constexpr char builtInShader[] = R"(
 Texture2D inputTexture : register(t0);
 SamplerState inputSampler : register(s0);
+
+cbuffer Frame : register(b0) {
+    float2 resolution;
+};
+
+cbuffer Sprite : register(b1) {
+    float2 spriteTopLeft;
+    float spriteSize;
+    uint tileIndex;
+};
 
 struct Vertex {
     float4 position : SV_Position;
@@ -26,6 +42,14 @@ Vertex vertexMain(uint id : SV_VertexID) {
     Vertex vertex;
     vertex.uv = float2(id & 1, id >> 1);
     vertex.position = float4(vertex.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return vertex;
+}
+
+Vertex spriteVertexMain(uint id : SV_VertexID) {
+    Vertex vertex;
+    vertex.uv = float2(id & 1, id >> 1);
+    float2 screenUV = (spriteTopLeft + vertex.uv * spriteSize) / resolution;
+    vertex.position = float4(screenUV * float2(2, -2) + float2(-1, 1), 0, 1);
     return vertex;
 }
 
@@ -42,6 +66,13 @@ struct FrameConstants {
     float padding[2];
 };
 static_assert(sizeof(FrameConstants) == 32);
+
+struct SpriteConstants {
+    float topLeft[2];
+    float size;
+    UINT tileIndex;
+};
+static_assert(sizeof(SpriteConstants) == 16);
 
 std::wstring compilerMessage(ID3DBlob& blob) {
     const auto* text = static_cast<const char*>(blob.GetBufferPointer());
@@ -73,7 +104,7 @@ HRESULT createTexture(ID3D11Device& device, UINT width, UINT height,
 }
 
 bool decodeImage(const std::filesystem::path& path, UINT& width, UINT& height,
-                 std::vector<std::uint8_t>& pixels) {
+                 std::vector<std::uint8_t>& pixels, UINT requiredSide) {
     ComPtr<IWICImagingFactory> factory;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(factory.GetAddressOf())))) return false;
@@ -86,7 +117,8 @@ bool decodeImage(const std::filesystem::path& path, UINT& width, UINT& height,
     if (FAILED(decoder->GetFrame(0, frame.GetAddressOf()))) return false;
     if (FAILED(frame->GetSize(&width, &height)) || !width || !height ||
         width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) return false;
+        height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        (requiredSide && (width != requiredSide || height != requiredSide))) return false;
 
     ComPtr<IWICFormatConverter> converter;
     if (FAILED(factory->CreateFormatConverter(converter.GetAddressOf()))) return false;
@@ -99,11 +131,49 @@ bool decodeImage(const std::filesystem::path& path, UINT& width, UINT& height,
                                           pixels.data()));
 }
 
+bool loadImageTexture(ID3D11Device& device, const std::filesystem::path& path,
+                      UINT& width, UINT& height, ID3D11ShaderResourceView** view,
+                      UINT requiredSide = 0) {
+    if (path.empty()) return false;
+    try {
+        std::vector<std::uint8_t> pixels;
+        if (decodeImage(path, width, height, pixels, requiredSide) &&
+            SUCCEEDED(createTexture(device, width, height, pixels.data(), view))) return true;
+    } catch (const std::bad_alloc&) {
+        // The caller handles a texture that could not be loaded.
+    }
+    OutputDebugStringW((L"WinScreenWiper could not load texture: " + path.wstring() + L"\n").c_str());
+    return false;
+}
+
+HRESULT createConstantBuffer(ID3D11Device& device, UINT size, ID3D11Buffer** buffer) {
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = size;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    return device.CreateBuffer(&desc, nullptr, buffer);
+}
+
+HRESULT createVertexShader(ID3D11Device& device, const char* entry, ID3D11VertexShader** vertex) {
+    ComPtr<ID3DBlob> shader;
+    const HRESULT result = D3DCompile(builtInShader, sizeof(builtInShader) - 1, "built-in",
+        nullptr, nullptr, entry, "vs_5_0", 0, 0, shader.GetAddressOf(), nullptr);
+    if (FAILED(result)) return result;
+    return device.CreateVertexShader(shader->GetBufferPointer(), shader->GetBufferSize(),
+                                     nullptr, vertex);
+}
+
+float wrapPosition(float value, float halfSize) {
+    const float span = 1.0f + 2.0f * halfSize;
+    const float offset = value + halfSize;
+    return offset - span * std::floor(offset / span) - halfSize;
+}
+
 }  // namespace
 
-HRESULT Renderer::initialize(HWND window, const std::filesystem::path& texturePath) {
+HRESULT Renderer::initialize(HWND window, const RendererSettings& settings) {
     DXGI_SWAP_CHAIN_DESC swap{};
-    swap.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    swap.BufferDesc.Format = renderFormat;
     swap.SampleDesc.Count = 1;
     swap.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     swap.BufferCount = 2;
@@ -128,26 +198,18 @@ HRESULT Renderer::initialize(HWND window, const std::filesystem::path& texturePa
     result = factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
     if (FAILED(result)) return result;
 
-    ComPtr<ID3DBlob> shader;
-    result = D3DCompile(builtInShader, sizeof(builtInShader) - 1, "built-in", nullptr, nullptr,
-                        "vertexMain", "vs_5_0", 0, 0, shader.GetAddressOf(), nullptr);
-    if (FAILED(result)) return result;
-    result = device_->CreateVertexShader(shader->GetBufferPointer(), shader->GetBufferSize(),
-                                         nullptr, vertexShader_.GetAddressOf());
+    result = createVertexShader(*device_.Get(), "vertexMain", vertexShader_.GetAddressOf());
     if (FAILED(result)) return result;
 
+    ComPtr<ID3DBlob> shader;
     result = D3DCompile(builtInShader, sizeof(builtInShader) - 1, "built-in", nullptr, nullptr,
-                        "pixelMain", "ps_5_0", 0, 0, shader.ReleaseAndGetAddressOf(), nullptr);
+                        "pixelMain", "ps_5_0", 0, 0, shader.GetAddressOf(), nullptr);
     if (FAILED(result)) return result;
     result = device_->CreatePixelShader(shader->GetBufferPointer(), shader->GetBufferSize(),
                                         nullptr, pixelShader_.GetAddressOf());
     if (FAILED(result)) return result;
 
-    D3D11_BUFFER_DESC constants{};
-    constants.ByteWidth = sizeof(FrameConstants);
-    constants.Usage = D3D11_USAGE_DEFAULT;
-    constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    result = device_->CreateBuffer(&constants, nullptr, constants_.GetAddressOf());
+    result = createConstantBuffer(*device_.Get(), sizeof(FrameConstants), constants_.GetAddressOf());
     if (FAILED(result)) return result;
 
     D3D11_SAMPLER_DESC sampler{};
@@ -159,72 +221,191 @@ HRESULT Renderer::initialize(HWND window, const std::filesystem::path& texturePa
     result = device_->CreateSamplerState(&sampler, sampler_.GetAddressOf());
     if (FAILED(result)) return result;
 
-    loadTexture(texturePath);
-    if (!texture_) return E_FAIL;
+    UINT qualityLevels = 0;
+    supportsMsaa_ = SUCCEEDED(device_->CheckMultisampleQualityLevels(
+        renderFormat, msaaSamples, &qualityLevels)) && qualityLevels > 0;
+    if (supportsMsaa_) {
+        D3D11_RASTERIZER_DESC rasterizer{};
+        rasterizer.FillMode = D3D11_FILL_SOLID;
+        rasterizer.CullMode = D3D11_CULL_BACK;
+        rasterizer.DepthClipEnable = TRUE;
+        rasterizer.MultisampleEnable = TRUE;
+        result = device_->CreateRasterizerState(&rasterizer, rasterizer_.GetAddressOf());
+        if (FAILED(result)) return result;
+    }
+
+    result = loadTextures(settings);
+    if (FAILED(result)) return result;
+    if (spriteSheet_) {
+        result = createSpritePipeline(settings);
+        if (FAILED(result)) return result;
+    }
     return createTarget();
 }
 
-void Renderer::loadTexture(const std::filesystem::path& path) {
-    if (!path.empty()) {
-        std::vector<std::uint8_t> pixels;
-        try {
-            if (decodeImage(path, textureWidth_, textureHeight_, pixels) &&
-                SUCCEEDED(createTexture(*device_.Get(), textureWidth_, textureHeight_,
-                                        pixels.data(), texture_.GetAddressOf()))) return;
-        } catch (const std::bad_alloc&) {
-            // An image too large to load also uses the checkerboard.
+HRESULT Renderer::loadTextures(const RendererSettings& settings) {
+    if (!loadImageTexture(*device_.Get(), settings.texturePath, textureWidth_, textureHeight_,
+                          texture_.GetAddressOf())) {
+        constexpr UINT size = 64;
+        std::array<std::uint32_t, size * size> checker{};
+        for (UINT y = 0; y < size; ++y) {
+            for (UINT x = 0; x < size; ++x) {
+                checker[y * size + x] = ((x / 8 + y / 8) % 2 == 0) ? 0xff313131 : 0xff898989;
+            }
         }
-        OutputDebugStringW((L"WinScreenWiper could not load texture: " + path.wstring() + L"\n").c_str());
+        textureWidth_ = textureHeight_ = size;
+        const HRESULT result = createTexture(*device_.Get(), size, size, checker.data(),
+                                              texture_.ReleaseAndGetAddressOf());
+        if (FAILED(result)) return result;
     }
 
-    constexpr UINT size = 64;
-    std::array<std::uint32_t, size * size> checker{};
-    for (UINT y = 0; y < size; ++y) {
-        for (UINT x = 0; x < size; ++x) {
-            checker[y * size + x] = ((x / 8 + y / 8) % 2 == 0) ? 0xff313131 : 0xff898989;
-        }
+    UINT width = 0, height = 0;
+    if (!loadImageTexture(*device_.Get(), settings.sparklePath, width, height,
+                          sparkleTexture_.GetAddressOf())) {
+        constexpr std::uint32_t black = 0;
+        const HRESULT result = createTexture(*device_.Get(), 1, 1, &black,
+                                              sparkleTexture_.ReleaseAndGetAddressOf());
+        if (FAILED(result)) return result;
     }
-    textureWidth_ = textureHeight_ = size;
-    createTexture(*device_.Get(), size, size, checker.data(), texture_.ReleaseAndGetAddressOf());
+    if (settings.spriteTileCount && settings.spriteSpawnCount) {
+        loadImageTexture(*device_.Get(), settings.spriteSheetPath, width, height,
+                         spriteSheet_.GetAddressOf(), spriteSheetSize);
+    }
+    return S_OK;
 }
 
-bool Renderer::reloadShader(const std::filesystem::path& path, std::wstring& error) {
+HRESULT Renderer::createSpritePipeline(const RendererSettings& settings) {
+    HRESULT result = createVertexShader(*device_.Get(), "spriteVertexMain",
+                                         spriteVertexShader_.GetAddressOf());
+    if (FAILED(result)) return result;
+    result = createConstantBuffer(*device_.Get(), sizeof(SpriteConstants),
+                                  spriteConstants_.GetAddressOf());
+    if (FAILED(result)) return result;
+
+    D3D11_BLEND_DESC blend{};
+    auto& target = blend.RenderTarget[0];
+    target.BlendEnable = TRUE;
+    target.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    target.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    target.BlendOp = D3D11_BLEND_OP_ADD;
+    target.SrcBlendAlpha = D3D11_BLEND_ONE;
+    target.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    target.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    result = device_->CreateBlendState(&blend, spriteBlend_.GetAddressOf());
+    if (FAILED(result)) return result;
+
+    std::mt19937 random(std::random_device{}());
+    std::uniform_real_distribution<float> position(0.0f, 1.0f);
+    std::uniform_real_distribution<float> angle(0.35f, 1.22f);
+    std::uniform_real_distribution<float> speed(0.08f, 0.22f);
+    std::bernoulli_distribution positive;
+    std::uniform_int_distribution<UINT> tile(0, settings.spriteTileCount - 1);
+    sprites_.reserve(settings.spriteSpawnCount);
+    for (UINT i = 0; i < settings.spriteSpawnCount; ++i) {
+        const float direction = angle(random);
+        const float magnitude = speed(random);
+        const float vx = std::cos(direction) * magnitude * (positive(random) ? 1.0f : -1.0f);
+        const float vy = std::sin(direction) * magnitude * (positive(random) ? 1.0f : -1.0f);
+        sprites_.push_back({position(random), position(random), vx, vy, tile(random)});
+    }
+    return S_OK;
+}
+
+namespace {
+
+std::wstring reloadPixelShader(ID3D11Device& device, const std::filesystem::path& path,
+                               ComPtr<ID3D11PixelShader>& activeShader) {
     ComPtr<ID3DBlob> shader;
     ComPtr<ID3DBlob> diagnostics;
     HRESULT result = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
         "main", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, shader.GetAddressOf(),
         diagnostics.GetAddressOf());
     if (FAILED(result)) {
-        error = diagnostics ? compilerMessage(*diagnostics.Get()) : L"Unable to compile " + path.wstring();
-        return false;
+        return diagnostics ? compilerMessage(*diagnostics.Get()) : L"Unable to compile " + path.wstring();
     }
 
     ComPtr<ID3D11PixelShader> replacement;
-    result = device_->CreatePixelShader(shader->GetBufferPointer(), shader->GetBufferSize(),
+    result = device.CreatePixelShader(shader->GetBufferPointer(), shader->GetBufferSize(),
                                         nullptr, replacement.GetAddressOf());
     if (FAILED(result)) {
-        error = L"Direct3D could not create the pixel shader from " + path.wstring();
-        return false;
+        return L"Direct3D could not create the pixel shader from " + path.wstring();
     }
-    pixelShader_ = std::move(replacement);
-    return true;
+    activeShader = std::move(replacement);
+    return {};
+}
+
+}  // namespace
+
+std::wstring Renderer::reloadShaders(const std::filesystem::path& directory) {
+    auto effectError = reloadPixelShader(*device_.Get(), directory / L"effect.hlsl", pixelShader_);
+    auto spriteError = reloadPixelShader(*device_.Get(), directory / L"sprite.hlsl", spritePixelShader_);
+    if (effectError.empty()) return spriteError;
+    if (spriteError.empty()) return effectError;
+    return effectError + L"\n\n" + spriteError;
 }
 
 HRESULT Renderer::createTarget() {
-    ComPtr<ID3D11Texture2D> buffer;
-    HRESULT result = swapChain_->GetBuffer(0, IID_PPV_ARGS(buffer.GetAddressOf()));
+    HRESULT result = swapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer_.GetAddressOf()));
     if (FAILED(result)) return result;
     D3D11_TEXTURE2D_DESC desc{};
-    buffer->GetDesc(&desc);
+    backBuffer_->GetDesc(&desc);
     width_ = desc.Width;
     height_ = desc.Height;
-    return device_->CreateRenderTargetView(buffer.Get(), nullptr, target_.GetAddressOf());
+    if (supportsMsaa_) {
+        D3D11_TEXTURE2D_DESC multisample{};
+        multisample.Width = width_;
+        multisample.Height = height_;
+        multisample.MipLevels = 1;
+        multisample.ArraySize = 1;
+        multisample.Format = renderFormat;
+        multisample.SampleDesc.Count = msaaSamples;
+        multisample.Usage = D3D11_USAGE_DEFAULT;
+        multisample.BindFlags = D3D11_BIND_RENDER_TARGET;
+        result = device_->CreateTexture2D(&multisample, nullptr, multisampleBuffer_.GetAddressOf());
+        if (SUCCEEDED(result)) {
+            result = device_->CreateRenderTargetView(multisampleBuffer_.Get(), nullptr,
+                                                      target_.GetAddressOf());
+            if (SUCCEEDED(result)) return S_OK;
+        }
+        multisampleBuffer_.Reset();
+        target_.Reset();
+    }
+    return device_->CreateRenderTargetView(backBuffer_.Get(), nullptr, target_.GetAddressOf());
+}
+
+void Renderer::drawSprites(float width, float height, float deltaTime) {
+    const float size = height * 0.10f;
+    const float halfWidth = size * 0.5f / width;
+    const float halfHeight = size * 0.5f / height;
+    const float step = std::min(deltaTime, 0.1f);
+    const float horizontalStep = step * height / width;
+
+    context_->OMSetBlendState(spriteBlend_.Get(), nullptr, UINT_MAX);
+    context_->VSSetShader(spriteVertexShader_.Get(), nullptr, 0);
+    context_->PSSetShader(spritePixelShader_.Get(), nullptr, 0);
+    context_->VSSetConstantBuffers(0, 1, constants_.GetAddressOf());
+    context_->VSSetConstantBuffers(1, 1, spriteConstants_.GetAddressOf());
+    context_->PSSetConstantBuffers(1, 1, spriteConstants_.GetAddressOf());
+    ID3D11ShaderResourceView* views[] = {spriteSheet_.Get(), nullptr};
+    context_->PSSetShaderResources(0, 2, views);
+
+    for (auto& sprite : sprites_) {
+        sprite.x = wrapPosition(sprite.x + sprite.velocityX * horizontalStep, halfWidth);
+        sprite.y = wrapPosition(sprite.y + sprite.velocityY * step, halfHeight);
+        const SpriteConstants data{{sprite.x * width - size * 0.5f, sprite.y * height - size * 0.5f},
+                                   size, sprite.tileIndex};
+        context_->UpdateSubresource(spriteConstants_.Get(), 0, nullptr, &data, 0, 0);
+        context_->Draw(4, 0);
+    }
 }
 
 HRESULT Renderer::draw(UINT width, UINT height, float time, float deltaTime) {
     if (width != width_ || height != height_) {
         context_->OMSetRenderTargets(0, nullptr, nullptr);
         target_.Reset();
+        multisampleBuffer_.Reset();
+        backBuffer_.Reset();
         HRESULT result = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
         if (FAILED(result)) return result;
         result = createTarget();
@@ -237,20 +418,35 @@ HRESULT Renderer::draw(UINT width, UINT height, float time, float deltaTime) {
         occluded_ = false;
     }
 
-    const FrameConstants frame{{static_cast<float>(width), static_cast<float>(height)},
+    FrameConstants frame{{static_cast<float>(width), static_cast<float>(height)},
         time, deltaTime, {static_cast<float>(textureWidth_), static_cast<float>(textureHeight_)}, {}};
     const D3D11_VIEWPORT viewport{0, 0, frame.resolution[0], frame.resolution[1], 0, 1};
     context_->UpdateSubresource(constants_.Get(), 0, nullptr, &frame, 0, 0);
     context_->RSSetViewports(1, &viewport);
+    context_->RSSetState(multisampleBuffer_ ? rasterizer_.Get() : nullptr);
     context_->OMSetRenderTargets(1, target_.GetAddressOf(), nullptr);
+    context_->OMSetBlendState(nullptr, nullptr, UINT_MAX);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     context_->VSSetShader(vertexShader_.Get(), nullptr, 0);
     context_->PSSetShader(pixelShader_.Get(), nullptr, 0);
     context_->PSSetConstantBuffers(0, 1, constants_.GetAddressOf());
-    context_->PSSetShaderResources(0, 1, texture_.GetAddressOf());
+    ID3D11Buffer* noBuffer = nullptr;
+    context_->PSSetConstantBuffers(1, 1, &noBuffer);
+    ID3D11ShaderResourceView* views[] = {texture_.Get(), sparkleTexture_.Get()};
+    context_->PSSetShaderResources(0, 2, views);
     context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
     context_->Draw(4, 0);
 
+    if (!sprites_.empty() && spritePixelShader_) {
+        frame.textureResolution[0] = frame.textureResolution[1] = static_cast<float>(spriteSheetSize);
+        context_->UpdateSubresource(constants_.Get(), 0, nullptr, &frame, 0, 0);
+        drawSprites(frame.resolution[0], frame.resolution[1], deltaTime);
+    }
+
+    if (multisampleBuffer_) {
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        context_->ResolveSubresource(backBuffer_.Get(), 0, multisampleBuffer_.Get(), 0, renderFormat);
+    }
     const HRESULT result = swapChain_->Present(1, 0);
     occluded_ = result == DXGI_STATUS_OCCLUDED;
     return result;

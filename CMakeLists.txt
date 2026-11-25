@@ -18,5 +18,7 @@ add_custom_target(package_screensaver ALL
             "$<TARGET_FILE:WinScreenWiper>" "$<TARGET_FILE_DIR:WinScreenWiper>/WinScreenWiper.scr"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/effect.hlsl" "$<TARGET_FILE_DIR:WinScreenWiper>/effect.hlsl"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/sprite.hlsl" "$<TARGET_FILE_DIR:WinScreenWiper>/sprite.hlsl"
     DEPENDS WinScreenWiper
     VERBATIM)

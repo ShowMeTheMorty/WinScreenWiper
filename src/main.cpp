@@ -3,8 +3,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
-#include <chrono>
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cwchar>
@@ -103,7 +104,10 @@ bool openSettings(const fs::path& path) {
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
         // A UTF-16 BOM lets the Win32 INI reader preserve Unicode filenames.
-        constexpr wchar_t contents[] = L"\xfeff" L"[Texture]\r\nPath=\r\n";
+        constexpr wchar_t contents[] = L"\xfeff"
+            L"[Texture]\r\nPath=\r\n\r\n"
+            L"[Sparkle]\r\nPath=\r\n\r\n"
+            L"[Sprites]\r\nSheetPath=\r\nTileCount=0\r\nSpawnCount=12\r\n";
         constexpr DWORD size = sizeof(contents) - sizeof(wchar_t);
         DWORD written = 0;
         const BOOL success = WriteFile(file, contents, size, &written, nullptr);
@@ -121,15 +125,39 @@ bool openSettings(const fs::path& path) {
         quotedPath.c_str(), nullptr, SW_SHOWNORMAL)) > 32;
 }
 
-fs::path configuredTexture(const fs::path& settings) {
-    if (settings.empty()) return {};
+std::wstring settingsValue(const fs::path& settings, const wchar_t* section, const wchar_t* key) {
     std::wstring value(32768, L'\0');
-    const DWORD size = GetPrivateProfileStringW(L"Texture", L"Path", L"", value.data(),
+    const DWORD size = GetPrivateProfileStringW(section, key, L"", value.data(),
                                                static_cast<DWORD>(value.size()), settings.c_str());
-    if (!size || size == value.size() - 1) return {};
+    if (size == value.size() - 1) return {};
     value.resize(size);
-    const fs::path texture(value);
+    return value;
+}
+
+fs::path configuredTexture(const fs::path& settings, const wchar_t* section, const wchar_t* key) {
+    const fs::path texture(settingsValue(settings, section, key));
+    if (texture.empty()) return {};
     return texture.is_relative() ? settings.parent_path() / texture : texture;
+}
+
+UINT spriteCount(const fs::path& settings, const wchar_t* key, UINT fallback, long maximum) {
+    const auto value = settingsValue(settings, L"Sprites", key);
+    const wchar_t* text = value.c_str();
+    wchar_t* end = nullptr;
+    const long number = std::wcstol(text, &end, 10);
+    if (end == text || *end != L'\0') return fallback;
+    return static_cast<UINT>(std::clamp(number, 0L, maximum));
+}
+
+RendererSettings readSettings(const fs::path& path) {
+    if (path.empty()) return {};
+    return {
+        configuredTexture(path, L"Texture", L"Path"),
+        configuredTexture(path, L"Sparkle", L"Path"),
+        configuredTexture(path, L"Sprites", L"SheetPath"),
+        spriteCount(path, L"TileCount", 0, 16),
+        spriteCount(path, L"SpawnCount", 12, 1024)
+    };
 }
 
 LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -223,7 +251,7 @@ void waitForMessages(DWORD timeout) {
 }
 
 HRESULT renderLoop(HWND window, HWND parent, Renderer& renderer, WindowState& state,
-                   const fs::path& shaderPath) {
+                   const fs::path& shaderDirectory) {
     using Clock = std::chrono::steady_clock;
     using Seconds = std::chrono::duration<float>;
     const auto start = Clock::now();
@@ -239,8 +267,8 @@ HRESULT renderLoop(HWND window, HWND parent, Renderer& renderer, WindowState& st
 
         if (state.reload) {
             state.reload = false;
-            std::wstring error;
-            if (!renderer.reloadShader(shaderPath, error)) {
+            const auto error = renderer.reloadShaders(shaderDirectory);
+            if (!error.empty()) {
                 MessageBoxW(window, error.c_str(), appName, MB_OK | MB_ICONERROR);
             }
         }
@@ -308,26 +336,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     HWND window = createWindow(instance, launch, state);
     if (!window) return reportError(nullptr, launch.mode, L"Could not create a window.");
     Renderer renderer;
-    HRESULT result = renderer.initialize(window, configuredTexture(settings));
+    HRESULT result = renderer.initialize(window, readSettings(settings));
     if (FAILED(result)) {
         DestroyWindow(window);
         return reportError(nullptr, launch.mode, graphicsError(result));
     }
 
-    const auto shaderPath = executable.parent_path() / L"effect.hlsl";
-    std::wstring shaderError;
-    const bool shaderLoaded = renderer.reloadShader(shaderPath, shaderError);
+    const auto shaderDirectory = executable.parent_path();
+    const auto shaderError = renderer.reloadShaders(shaderDirectory);
     GetCursorPos(&state.initialCursor);
     ShowWindow(window, launch.mode == Mode::preview ? SW_SHOWNA :
                        launch.mode == Mode::fullscreen ? SW_SHOW : showCommand);
-    if (!shaderLoaded) {
+    if (!shaderError.empty()) {
         OutputDebugStringW((shaderError + L"\n").c_str());
         if (launch.mode == Mode::development) {
             MessageBoxW(window, shaderError.c_str(), appName, MB_OK | MB_ICONERROR);
         }
     }
 
-    result = renderLoop(window, launch.parent, renderer, state, shaderPath);
+    result = renderLoop(window, launch.parent, renderer, state, shaderDirectory);
     if (IsWindow(window)) DestroyWindow(window);
     return FAILED(result) ? reportError(nullptr, launch.mode, graphicsError(result)) : 0;
 }
