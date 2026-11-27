@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> spriteSheet_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> spriteBlend_;
     std::vector<Sprite> sprites_;
+    std::mt19937 spriteRandom_;
+    UINT spriteTileCount_ = 0;
     UINT textureWidth_ = 0;
     UINT textureHeight_ = 0;
     bool supportsMsaa_ = false;

@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdint>
 #include <new>
-#include <random>
 #include <utility>
 
 using Microsoft::WRL::ComPtr;
@@ -163,10 +162,12 @@ HRESULT createVertexShader(ID3D11Device& device, const char* entry, ID3D11Vertex
                                      nullptr, vertex);
 }
 
-float wrapPosition(float value, float halfSize) {
+bool wrapPosition(float& value, float halfSize) {
     const float span = 1.0f + 2.0f * halfSize;
-    const float offset = value + halfSize;
-    return offset - span * std::floor(offset / span) - halfSize;
+    const float wraps = std::floor((value + halfSize) / span);
+    if (wraps == 0.0f) return false;
+    value -= span * wraps;
+    return true;
 }
 
 }  // namespace
@@ -295,19 +296,20 @@ HRESULT Renderer::createSpritePipeline(const RendererSettings& settings) {
     result = device_->CreateBlendState(&blend, spriteBlend_.GetAddressOf());
     if (FAILED(result)) return result;
 
-    std::mt19937 random(std::random_device{}());
+    spriteRandom_.seed(std::random_device{}());
+    spriteTileCount_ = settings.spriteTileCount;
     std::uniform_real_distribution<float> position(0.0f, 1.0f);
     std::uniform_real_distribution<float> angle(0.35f, 1.22f);
     std::uniform_real_distribution<float> speed(0.08f, 0.22f);
     std::bernoulli_distribution positive;
-    std::uniform_int_distribution<UINT> tile(0, settings.spriteTileCount - 1);
+    std::uniform_int_distribution<UINT> tile(0, spriteTileCount_ - 1);
     sprites_.reserve(settings.spriteSpawnCount);
     for (UINT i = 0; i < settings.spriteSpawnCount; ++i) {
-        const float direction = angle(random);
-        const float magnitude = speed(random);
-        const float vx = std::cos(direction) * magnitude * (positive(random) ? 1.0f : -1.0f);
-        const float vy = std::sin(direction) * magnitude * (positive(random) ? 1.0f : -1.0f);
-        sprites_.push_back({position(random), position(random), vx, vy, tile(random)});
+        const float direction = angle(spriteRandom_);
+        const float magnitude = speed(spriteRandom_);
+        const float vx = std::cos(direction) * magnitude * (positive(spriteRandom_) ? 1.0f : -1.0f);
+        const float vy = std::sin(direction) * magnitude * (positive(spriteRandom_) ? 1.0f : -1.0f);
+        sprites_.push_back({position(spriteRandom_), position(spriteRandom_), vx, vy, tile(spriteRandom_)});
     }
     return S_OK;
 }
@@ -391,8 +393,16 @@ void Renderer::drawSprites(float width, float height, float deltaTime) {
     context_->PSSetShaderResources(0, 2, views);
 
     for (auto& sprite : sprites_) {
-        sprite.x = wrapPosition(sprite.x + sprite.velocityX * horizontalStep, halfWidth);
-        sprite.y = wrapPosition(sprite.y + sprite.velocityY * step, halfHeight);
+        sprite.x += sprite.velocityX * horizontalStep;
+        sprite.y += sprite.velocityY * step;
+        const bool wrappedX = wrapPosition(sprite.x, halfWidth);
+        const bool wrappedY = wrapPosition(sprite.y, halfHeight);
+        if ((wrappedX || wrappedY) && spriteTileCount_ > 1) {
+            std::uniform_int_distribution<UINT> otherTile(0, spriteTileCount_ - 2);
+            const UINT candidate = otherTile(spriteRandom_);
+            // Skip the current tile while giving all other populated tiles equal odds.
+            sprite.tileIndex = candidate < sprite.tileIndex ? candidate : candidate + 1;
+        }
         const SpriteConstants data{{sprite.x * width - size * 0.5f, sprite.y * height - size * 0.5f},
                                    size, sprite.tileIndex};
         context_->UpdateSubresource(spriteConstants_.Get(), 0, nullptr, &data, 0, 0);

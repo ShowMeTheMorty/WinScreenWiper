@@ -40,7 +40,7 @@ Add the new sections to an existing INI. Paths can be absolute or relative to th
 
 - `[Texture]` uses the built-in checkerboard when the image is missing or unreadable. `[Sparkle]` uses transparent black in that case.
 - The sprite sheet is 2048×2048 with sixteen 512×512 tiles. Set `TileCount` to the number of populated tiles (0–16), starting at the top left and filling each row left to right. The default is 0.
-- `SpawnCount` defaults to 12 and accepts 0–1024. Either count set to 0, or a missing or invalid sheet, disables sprites. Sprites drift diagonally and wrap once they leave the viewport. Each sprite is square with a side length of 10% of the viewport height.
+- `SpawnCount` defaults to 12 and accepts 0–1024. Either count set to 0, or a missing or invalid sheet, disables sprites. Sprites drift diagonally and wrap once they leave the viewport, picking a different populated tile each time if at least two are available. Each sprite is square with a side length of 10% of the viewport height.
 
 ## Write the shaders
 
