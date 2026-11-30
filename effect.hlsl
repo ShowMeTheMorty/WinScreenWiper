@@ -7,63 +7,73 @@ cbuffer Frame : register(b0) {
 };
 
 Texture2D inputTexture : register(t0);
-Texture2D sparkleTexture : register(t1);
 SamplerState inputSampler : register(s0);
 
-// Sparkle controls
-static const float sparkleLoopSeconds = 2.0;        // Time between flashes on the same texel
-static const float sparkleRiseSeconds = 0.235;      // Time to reach peak brightness
-static const float sparkleFadeSeconds = 0.160;      // Time to fade after the peak
-static const float2 sparkleDensity = float2(0.82, 0.96);  // Green values for zero and full strength
-static const float2 sparkleStrength = float2(0.5, 1.0);  // Dim-to-bright range from blue
-static const float3 sparkleColor = float3(0.9, 0.5, 0.28); // Additive highlight color
-static const float sparkleBrightness = 2.0;         // Overall highlight intensity
+#include "sparkle.hlsli"
 
 static const float sdfEdge = 0.5;
 
 // Outside pulse controls
-static const float outsidePulseTravelSeconds = 5.5;
-static const float outsidePulsePauseSeconds = 7.75;
+static const float outsidePulseTravelSeconds = 10.5;
+static const float outsidePulsePauseSeconds = 0.75;
 static const float outsidePulseEndSdf = 0.06;    // Lower values let the pulse travel farther
-static const float outsidePulseWidth = 0.02;    // Full width of the bright core, in SDF units
-static const float outsidePulseSoftness = 0.039; // Feather on each side, in SDF units
-static const float3 outsidePulseColor = float3(0.2, 0.0, 0.0);
+static const float outsidePulseAttackWidth = 0.004; // Rise on the leading side, in SDF units
+static const float outsidePulseTailLength = 0.29;    // Fade behind the front, in SDF units
 static const float outsidePulseBrightness = 0.65;
 
-float3 evaluateSparkle(float2 uv, float seconds) {
-    uint width, height;
-    sparkleTexture.GetDimensions(width, height);
-    int2 size = int2(width, height);
-    int2 texel = clamp(int2(uv * size), int2(0, 0), size - 1);
-    float3 noise = sparkleTexture.Load(int3(texel, 0)).rgb;
+// Inside pulse controls
+static const float3 innerEdgeColor = float3(0.8, 0.0, 0.0);
+static const float3 innerFillColor = float3(0.1, 0.7, 0.05);
+static const float innerPulseTravelSeconds = 6.0;
+static const float innerPulsePauseSeconds = 10.0;
+static const float innerPulseEndSdf = 1.0;      // Higher values reach deeper inside
+static const float innerPulseAttackWidth = 0.06;
+static const float innerPulseStrength = 1.0;    // 1.0 fully swaps the edge and fill colors
+static const float innerPulseStencilOffsetSeconds = 0.12; // Delay per unit of stencil wave
 
-    // Red sets the phase, with one distinct phase for each 8-bit value.
-    float phase = (noise.r * 255.0 + 0.5) / 256.0;
-    float ageSeconds = (frac(seconds / sparkleLoopSeconds - phase + 0.5) - 0.5)
-        * sparkleLoopSeconds;
-    float rise = smoothstep(-sparkleRiseSeconds, 0.0, ageSeconds);
-    float fade = 1.0 - smoothstep(0.0, sparkleFadeSeconds, ageSeconds);
-    float density = smoothstep(sparkleDensity.x, sparkleDensity.y, noise.g);
-    float strength = lerp(sparkleStrength.x, sparkleStrength.y, noise.b);
+// Blue-channel stencil wave controls
+static const float stencilWaveRate = 0.6;     // Loops per second
+static const float stencilWaveSoftness = 0.62;
+static const float stencilWaveAmplitude = 10.0;
+static const float stencilWaveBaseline = 1.0;
 
-    return sparkleColor * sparkleBrightness * rise * fade * density * strength;
-}
-
-float3 evaluateOutsidePulse(float sdf, float seconds) {
+float evaluateOutsidePulse(float sdf, float seconds) {
     float travelSeconds = max(outsidePulseTravelSeconds, 0.0001);
     float cycleSeconds = travelSeconds + max(outsidePulsePauseSeconds, 0.0);
     float progress = saturate(fmod(seconds, cycleSeconds) / travelSeconds);
 
     float endSdf = clamp(outsidePulseEndSdf, 0.0, sdfEdge);
-    float halfWidth = 0.5 * max(outsidePulseWidth, 0.0);
-    float feather = max(outsidePulseSoftness, 0.0001);
-    float radius = halfWidth + feather;
-    // Move the entire band out of the visible range at both ends of the loop.
-    float center = lerp(sdfEdge + radius, endSdf - radius, progress);
-    float band = 1.0 - smoothstep(halfWidth, radius, abs(sdf - center));
-    float endFade = smoothstep(endSdf, endSdf + feather, sdf);
+    float attackWidth = max(outsidePulseAttackWidth, 0.0001);
+    float tailLength = max(outsidePulseTailLength, 0.0001);
+    // Start before the outline and let the whole tail clear the cutoff before pausing.
+    float frontSdf = lerp(sdfEdge + attackWidth, endSdf - tailLength, progress);
+    // Higher SDF values are behind the front as it moves outward.
+    float distanceBehindFront = sdf - frontSdf;
+    float attack = smoothstep(-attackWidth, 0.0, distanceBehindFront);
+    float tail = saturate(1.0 - distanceBehindFront / tailLength);
+    float endFade = smoothstep(endSdf, endSdf + attackWidth, sdf);
 
-    return outsidePulseColor * outsidePulseBrightness * band * endFade;
+    return outsidePulseBrightness * attack * tail * tail * endFade;
+}
+
+float evaluateInnerPulse(float sdf, float seconds, float stencilWave) {
+    float travelSeconds = max(innerPulseTravelSeconds, 0.0001);
+    float cycleSeconds = travelSeconds + max(innerPulsePauseSeconds, 0.0);
+    float shiftedSeconds = seconds - stencilWave * innerPulseStencilOffsetSeconds;
+    float cyclePosition = max(shiftedSeconds, 0.0) / cycleSeconds;
+    float progress = saturate(frac(cyclePosition) * cycleSeconds / travelSeconds);
+    // Odd cycles start with the swapped palette.
+    float previousSwap = 2.0 * frac(floor(cyclePosition) * 0.5);
+
+    float endSdf = clamp(innerPulseEndSdf, sdfEdge, 1.0);
+    float attackWidth = max(innerPulseAttackWidth, 0.0001);
+    float endFadeSdf = endSdf + attackWidth;
+    float frontSdf = lerp(sdfEdge - attackWidth, endFadeSdf, progress);
+    float crossed = smoothstep(-attackWidth, 0.0, frontSdf - sdf);
+    float endFade = 1.0 - smoothstep(endSdf, endFadeSdf, sdf);
+
+    float paletteSwap = lerp(previousSwap, 1.0 - previousSwap, crossed);
+    return saturate(innerPulseStrength * paletteSwap * endFade);
 }
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -77,17 +87,27 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     float3 output;
 
-    float edge = 1.0 - saturate(abs(sdfEdge - sdfData) * 20);
 
     if (sdfData > sdfEdge) {
         // inside
-        output = float3(0.2, 0.4, 0.1) + evaluateSparkle(uv, time);
-    } else {
-        // outside
-        output = float3(0.03, 0.03, 0.03) + evaluateOutsidePulse(sdfData, time);
-    }
+        float edge = 1.0 - saturate(abs(sdfEdge - sdfData) * 11);
+        float stencilWave = stencilWaveBaseline + stencilWaveAmplitude
+            * evaluatePhaseCloseness(stencil, time * stencilWaveRate, stencilWaveSoftness);
+        float paletteSwap = evaluateInnerPulse(sdfData, time, stencilWave);
+        float edgeColorWeight = lerp(edge, 1.0 - edge, paletteSwap);
+        output = lerp(innerFillColor, innerEdgeColor, edgeColorWeight);
+        output = output * evaluateSparkle(uv, resolution, time, 1, edge*3+1, 1) + output * 0.5;
 
-    output = edge * float3(0.9, 0.2, 0.2) + (1.0 - edge) * output;
+      } else {
+        // outside
+        float pulse = evaluateOutsidePulse(sdfData, time);
+        float3 pulseColour = glow * float3(0.0,1.0,0.0) + (1.0-glow) * float3(1.0,0.0,0.0);
+        float3 colouredPulse = pulseColour * evaluateSparkle(
+            uv, resolution, time, pulse*1 + 1.0 + glow * 4, pulse*(glow+1)*2, 3.0);
+        output = float3(0.0, 0.0, 0.0) + colouredPulse;
+    }
+    output += float3(0, 0.1, 0) * glow;
+
 
     return float4(output, 1.0);
 }

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cwchar>
@@ -105,9 +106,10 @@ bool openSettings(const fs::path& path) {
     if (file != INVALID_HANDLE_VALUE) {
         // A UTF-16 BOM lets the Win32 INI reader preserve Unicode filenames.
         constexpr wchar_t contents[] = L"\xfeff"
+            L"[Shader]\r\nPath=\r\nSpritePath=\r\nSparkleIncludePath=\r\n\r\n"
             L"[Texture]\r\nPath=\r\n\r\n"
             L"[Sparkle]\r\nPath=\r\n\r\n"
-            L"[Sprites]\r\nSheetPath=\r\nTileCount=0\r\nSpawnCount=12\r\n";
+            L"[Sprites]\r\nSheetPath=\r\nTileCount=0\r\nSpawnCount=12\r\nSpeedMultiplier=1.0\r\n";
         constexpr DWORD size = sizeof(contents) - sizeof(wchar_t);
         DWORD written = 0;
         const BOOL success = WriteFile(file, contents, size, &written, nullptr);
@@ -134,10 +136,11 @@ std::wstring settingsValue(const fs::path& settings, const wchar_t* section, con
     return value;
 }
 
-fs::path configuredTexture(const fs::path& settings, const wchar_t* section, const wchar_t* key) {
-    const fs::path texture(settingsValue(settings, section, key));
-    if (texture.empty()) return {};
-    return texture.is_relative() ? settings.parent_path() / texture : texture;
+fs::path configuredPath(const fs::path& settings, const wchar_t* section, const wchar_t* key) {
+    if (settings.empty()) return {};
+    const fs::path path(settingsValue(settings, section, key));
+    if (path.empty()) return {};
+    return path.is_relative() ? settings.parent_path() / path : path;
 }
 
 UINT spriteCount(const fs::path& settings, const wchar_t* key, UINT fallback, long maximum) {
@@ -149,14 +152,37 @@ UINT spriteCount(const fs::path& settings, const wchar_t* key, UINT fallback, lo
     return static_cast<UINT>(std::clamp(number, 0L, maximum));
 }
 
+float spriteSpeedMultiplier(const fs::path& settings) {
+    const auto value = settingsValue(settings, L"Sprites", L"SpeedMultiplier");
+    const wchar_t* text = value.c_str();
+    wchar_t* end = nullptr;
+    const float multiplier = std::wcstof(text, &end);
+    if (end == text || *end != L'\0' || !std::isfinite(multiplier) || multiplier < 0.0f) return 1.0f;
+    return multiplier;
+}
+
 RendererSettings readSettings(const fs::path& path) {
     if (path.empty()) return {};
     return {
-        configuredTexture(path, L"Texture", L"Path"),
-        configuredTexture(path, L"Sparkle", L"Path"),
-        configuredTexture(path, L"Sprites", L"SheetPath"),
+        configuredPath(path, L"Texture", L"Path"),
+        configuredPath(path, L"Sparkle", L"Path"),
+        configuredPath(path, L"Sprites", L"SheetPath"),
         spriteCount(path, L"TileCount", 0, 16),
-        spriteCount(path, L"SpawnCount", 12, 1024)
+        spriteCount(path, L"SpawnCount", 12, 1024),
+        spriteSpeedMultiplier(path)
+    };
+}
+
+ShaderPaths shaderPaths(const fs::path& settings, const fs::path& executableDirectory) {
+    const auto withDefault = [&](const wchar_t* key, const wchar_t* filename) {
+        auto path = configuredPath(settings, L"Shader", key);
+        if (path.empty()) path = executableDirectory / filename;
+        return path;
+    };
+    return {
+        withDefault(L"Path", L"effect.hlsl"),
+        withDefault(L"SpritePath", L"sprite.hlsl"),
+        withDefault(L"SparkleIncludePath", L"sparkle.hlsli")
     };
 }
 
@@ -251,7 +277,7 @@ void waitForMessages(DWORD timeout) {
 }
 
 HRESULT renderLoop(HWND window, HWND parent, Renderer& renderer, WindowState& state,
-                   const fs::path& shaderDirectory) {
+                   const ShaderPaths& shaders) {
     using Clock = std::chrono::steady_clock;
     using Seconds = std::chrono::duration<float>;
     const auto start = Clock::now();
@@ -267,7 +293,7 @@ HRESULT renderLoop(HWND window, HWND parent, Renderer& renderer, WindowState& st
 
         if (state.reload) {
             state.reload = false;
-            const auto error = renderer.reloadShaders(shaderDirectory);
+            const auto error = renderer.reloadShaders(shaders);
             if (!error.empty()) {
                 MessageBoxW(window, error.c_str(), appName, MB_OK | MB_ICONERROR);
             }
@@ -328,7 +354,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     const auto settings = settingsPath();
     if (launch.mode == Mode::settings) {
         return openSettings(settings) ? 0 :
-            reportError(nullptr, launch.mode, L"Could not open the texture settings file.");
+            reportError(nullptr, launch.mode, L"Could not open the settings file.");
     }
 
     SetProcessDPIAware();
@@ -342,8 +368,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         return reportError(nullptr, launch.mode, graphicsError(result));
     }
 
-    const auto shaderDirectory = executable.parent_path();
-    const auto shaderError = renderer.reloadShaders(shaderDirectory);
+    const auto shaders = shaderPaths(settings, executable.parent_path());
+    const auto shaderError = renderer.reloadShaders(shaders);
     GetCursorPos(&state.initialCursor);
     ShowWindow(window, launch.mode == Mode::preview ? SW_SHOWNA :
                        launch.mode == Mode::fullscreen ? SW_SHOW : showCommand);
@@ -354,7 +380,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         }
     }
 
-    result = renderLoop(window, launch.parent, renderer, state, shaderDirectory);
+    result = renderLoop(window, launch.parent, renderer, state, shaders);
     if (IsWindow(window)) DestroyWindow(window);
     return FAILED(result) ? reportError(nullptr, launch.mode, graphicsError(result)) : 0;
 }

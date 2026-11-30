@@ -14,12 +14,19 @@ struct RendererSettings {
     std::filesystem::path spriteSheetPath;
     UINT spriteTileCount = 0;
     UINT spriteSpawnCount = 0;
+    float spriteSpeedMultiplier = 1.0f;
+};
+
+struct ShaderPaths {
+    std::filesystem::path effect;
+    std::filesystem::path sprite;
+    std::filesystem::path sparkleInclude;
 };
 
 class Renderer {
 public:
     HRESULT initialize(HWND window, const RendererSettings& settings);
-    std::wstring reloadShaders(const std::filesystem::path& directory);
+    std::wstring reloadShaders(const ShaderPaths& paths);
     HRESULT draw(UINT width, UINT height, float time, float deltaTime);
 
 private:

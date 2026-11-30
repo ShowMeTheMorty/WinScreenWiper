@@ -37,6 +37,12 @@ struct Vertex {
     float2 uv : TEXCOORD0;
 };
 
+struct SpriteVertex {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    float2 screenUV : TEXCOORD1;
+};
+
 Vertex vertexMain(uint id : SV_VertexID) {
     Vertex vertex;
     vertex.uv = float2(id & 1, id >> 1);
@@ -44,11 +50,11 @@ Vertex vertexMain(uint id : SV_VertexID) {
     return vertex;
 }
 
-Vertex spriteVertexMain(uint id : SV_VertexID) {
-    Vertex vertex;
+SpriteVertex spriteVertexMain(uint id : SV_VertexID) {
+    SpriteVertex vertex;
     vertex.uv = float2(id & 1, id >> 1);
-    float2 screenUV = (spriteTopLeft + vertex.uv * spriteSize) / resolution;
-    vertex.position = float4(screenUV * float2(2, -2) + float2(-1, 1), 0, 1);
+    vertex.screenUV = (spriteTopLeft + vertex.uv * spriteSize) / resolution;
+    vertex.position = float4(vertex.screenUV * float2(2, -2) + float2(-1, 1), 0, 1);
     return vertex;
 }
 
@@ -162,11 +168,16 @@ HRESULT createVertexShader(ID3D11Device& device, const char* entry, ID3D11Vertex
                                      nullptr, vertex);
 }
 
-bool wrapPosition(float& value, float halfSize) {
-    const float span = 1.0f + 2.0f * halfSize;
-    const float wraps = std::floor((value + halfSize) / span);
-    if (wraps == 0.0f) return false;
-    value -= span * wraps;
+bool moveAndWrap(float& value, double displacement, float halfSize) {
+    const double next = value + displacement;
+    const double span = 1.0 + 2.0 * halfSize;
+    const double offset = next + halfSize;
+    if (offset >= 0.0 && offset < span) {
+        value = static_cast<float>(next);
+        return false;
+    }
+    const double wrapped = std::fmod(offset, span);
+    value = static_cast<float>((wrapped < 0.0 ? wrapped + span : wrapped) - halfSize);
     return true;
 }
 
@@ -287,7 +298,7 @@ HRESULT Renderer::createSpritePipeline(const RendererSettings& settings) {
     auto& target = blend.RenderTarget[0];
     target.BlendEnable = TRUE;
     target.SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    target.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    target.DestBlend = D3D11_BLEND_ONE;
     target.BlendOp = D3D11_BLEND_OP_ADD;
     target.SrcBlendAlpha = D3D11_BLEND_ONE;
     target.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
@@ -300,13 +311,13 @@ HRESULT Renderer::createSpritePipeline(const RendererSettings& settings) {
     spriteTileCount_ = settings.spriteTileCount;
     std::uniform_real_distribution<float> position(0.0f, 1.0f);
     std::uniform_real_distribution<float> angle(0.35f, 1.22f);
-    std::uniform_real_distribution<float> speed(0.08f, 0.22f);
+    std::uniform_real_distribution<float> speed(0.06f, 0.165f);
     std::bernoulli_distribution positive;
     std::uniform_int_distribution<UINT> tile(0, spriteTileCount_ - 1);
     sprites_.reserve(settings.spriteSpawnCount);
     for (UINT i = 0; i < settings.spriteSpawnCount; ++i) {
         const float direction = angle(spriteRandom_);
-        const float magnitude = speed(spriteRandom_);
+        const float magnitude = speed(spriteRandom_) * settings.spriteSpeedMultiplier;
         const float vx = std::cos(direction) * magnitude * (positive(spriteRandom_) ? 1.0f : -1.0f);
         const float vy = std::sin(direction) * magnitude * (positive(spriteRandom_) ? 1.0f : -1.0f);
         sprites_.push_back({position(spriteRandom_), position(spriteRandom_), vx, vy, tile(spriteRandom_)});
@@ -316,15 +327,88 @@ HRESULT Renderer::createSpritePipeline(const RendererSettings& settings) {
 
 namespace {
 
+class ShaderIncludes final : public ID3DInclude {
+public:
+    ShaderIncludes(const std::filesystem::path& shader, const std::filesystem::path& sparkle)
+        : shaderDirectory_(shader.parent_path()), sparkle_(sparkle) {}
+
+    HRESULT STDMETHODCALLTYPE Open(D3D_INCLUDE_TYPE, LPCSTR filename, LPCVOID parentData,
+                                    LPCVOID* data, UINT* bytes) override try {
+        const std::filesystem::path request(filename);
+        ComPtr<ID3DBlob> contents;
+        std::filesystem::path path;
+        const auto read = [&](std::filesystem::path candidate) {
+            path = std::move(candidate);
+            return D3DReadFileToBlob(path.c_str(), contents.ReleaseAndGetAddressOf());
+        };
+
+        HRESULT result;
+        if (_wcsicmp(request.lexically_normal().c_str(), L"sparkle.hlsli") == 0) {
+            result = read(sparkle_);
+            if (FAILED(result)) failedSparkle_ = true;
+        } else {
+            const auto parent = std::find_if(openFiles_.rbegin(), openFiles_.rend(),
+                [&](const OpenFile& file) { return file.contents->GetBufferPointer() == parentData; });
+            // The compiler may omit parentData for a nested include.
+            const auto& directory = parent != openFiles_.rend() ? parent->directory :
+                (openFiles_.empty() ? shaderDirectory_ : openFiles_.back().directory);
+            result = read(directory / request);
+            if (FAILED(result) && request.is_relative() && directory != shaderDirectory_) {
+                result = read(shaderDirectory_ / request);
+            }
+            if (FAILED(result) && request.is_relative()) {
+                result = read(std::filesystem::absolute(request));
+            }
+        }
+        if (FAILED(result)) return result;
+        const auto size = contents->GetBufferSize();
+        if (size > UINT_MAX) return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+
+        openFiles_.push_back({path.parent_path(), std::move(contents)});
+        *data = openFiles_.back().contents->GetBufferPointer();
+        *bytes = static_cast<UINT>(size);
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (const std::filesystem::filesystem_error&) {
+        return E_FAIL;
+    }
+
+    HRESULT STDMETHODCALLTYPE Close(LPCVOID data) override {
+        const auto file = std::find_if(openFiles_.begin(), openFiles_.end(),
+            [&](const OpenFile& open) { return open.contents->GetBufferPointer() == data; });
+        if (file == openFiles_.end()) return E_INVALIDARG;
+        openFiles_.erase(file);
+        return S_OK;
+    }
+
+    bool failedSparkle() const { return failedSparkle_; }
+
+private:
+    struct OpenFile {
+        std::filesystem::path directory;
+        ComPtr<ID3DBlob> contents;
+    };
+
+    std::filesystem::path shaderDirectory_;
+    const std::filesystem::path& sparkle_;
+    std::vector<OpenFile> openFiles_;
+    bool failedSparkle_ = false;
+};
+
 std::wstring reloadPixelShader(ID3D11Device& device, const std::filesystem::path& path,
+                               const std::filesystem::path& sparkleInclude,
                                ComPtr<ID3D11PixelShader>& activeShader) {
     ComPtr<ID3DBlob> shader;
     ComPtr<ID3DBlob> diagnostics;
-    HRESULT result = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+    ShaderIncludes includes(path, sparkleInclude);
+    HRESULT result = D3DCompileFromFile(path.c_str(), nullptr, &includes,
         "main", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, shader.GetAddressOf(),
         diagnostics.GetAddressOf());
     if (FAILED(result)) {
-        return diagnostics ? compilerMessage(*diagnostics.Get()) : L"Unable to compile " + path.wstring();
+        auto message = diagnostics ? compilerMessage(*diagnostics.Get()) : L"Unable to compile " + path.wstring();
+        if (includes.failedSparkle()) message += L"\nUnable to read sparkle include " + sparkleInclude.wstring();
+        return message;
     }
 
     ComPtr<ID3D11PixelShader> replacement;
@@ -339,9 +423,9 @@ std::wstring reloadPixelShader(ID3D11Device& device, const std::filesystem::path
 
 }  // namespace
 
-std::wstring Renderer::reloadShaders(const std::filesystem::path& directory) {
-    auto effectError = reloadPixelShader(*device_.Get(), directory / L"effect.hlsl", pixelShader_);
-    auto spriteError = reloadPixelShader(*device_.Get(), directory / L"sprite.hlsl", spritePixelShader_);
+std::wstring Renderer::reloadShaders(const ShaderPaths& paths) {
+    auto effectError = reloadPixelShader(*device_.Get(), paths.effect, paths.sparkleInclude, pixelShader_);
+    auto spriteError = reloadPixelShader(*device_.Get(), paths.sprite, paths.sparkleInclude, spritePixelShader_);
     if (effectError.empty()) return spriteError;
     if (spriteError.empty()) return effectError;
     return effectError + L"\n\n" + spriteError;
@@ -389,14 +473,14 @@ void Renderer::drawSprites(float width, float height, float deltaTime) {
     context_->VSSetConstantBuffers(0, 1, constants_.GetAddressOf());
     context_->VSSetConstantBuffers(1, 1, spriteConstants_.GetAddressOf());
     context_->PSSetConstantBuffers(1, 1, spriteConstants_.GetAddressOf());
-    ID3D11ShaderResourceView* views[] = {spriteSheet_.Get(), nullptr};
-    context_->PSSetShaderResources(0, 2, views);
+    ID3D11ShaderResourceView* views[] = {spriteSheet_.Get(), sparkleTexture_.Get(), texture_.Get()};
+    context_->PSSetShaderResources(0, 3, views);
+    context_->PSSetSamplers(2, 1, sampler_.GetAddressOf());
 
     for (auto& sprite : sprites_) {
-        sprite.x += sprite.velocityX * horizontalStep;
-        sprite.y += sprite.velocityY * step;
-        const bool wrappedX = wrapPosition(sprite.x, halfWidth);
-        const bool wrappedY = wrapPosition(sprite.y, halfHeight);
+        const bool wrappedX = moveAndWrap(sprite.x, static_cast<double>(sprite.velocityX) * horizontalStep,
+                                          halfWidth);
+        const bool wrappedY = moveAndWrap(sprite.y, static_cast<double>(sprite.velocityY) * step, halfHeight);
         if ((wrappedX || wrappedY) && spriteTileCount_ > 1) {
             std::uniform_int_distribution<UINT> otherTile(0, spriteTileCount_ - 2);
             const UINT candidate = otherTile(spriteRandom_);
@@ -442,9 +526,10 @@ HRESULT Renderer::draw(UINT width, UINT height, float time, float deltaTime) {
     context_->PSSetConstantBuffers(0, 1, constants_.GetAddressOf());
     ID3D11Buffer* noBuffer = nullptr;
     context_->PSSetConstantBuffers(1, 1, &noBuffer);
-    ID3D11ShaderResourceView* views[] = {texture_.Get(), sparkleTexture_.Get()};
-    context_->PSSetShaderResources(0, 2, views);
-    context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
+    ID3D11ShaderResourceView* views[] = {texture_.Get(), sparkleTexture_.Get(), nullptr};
+    context_->PSSetShaderResources(0, 3, views);
+    ID3D11SamplerState* samplers[] = {sampler_.Get(), sampler_.Get(), nullptr};
+    context_->PSSetSamplers(0, 3, samplers);
     context_->Draw(4, 0);
 
     if (!sprites_.empty() && spritePixelShader_) {
